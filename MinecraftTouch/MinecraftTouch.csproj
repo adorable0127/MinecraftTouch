@@ -7,9 +7,10 @@
     <Nullable>enable</Nullable>
     <AssemblyName>MinecraftTouch</AssemblyName>
     <RootNamespace>MinecraftTouch</RootNamespace>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <InformationalVersion>1.1.0</InformationalVersion>
     <Title>我的世界java版触屏工具 --by xztx127</Title>
     <Product>我的世界java版触屏工具 --by xztx127</Product>
     <Authors>xztx127</Authors>
@@ -24,9 +25,13 @@
     <Deterministic>true</Deterministic>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="Tests\**\*.cs"/>
     <Resource Include="Resources\app.ico"/>
     <Resource Include="Resources\app-dark.ico"/>
     <Reference Include="System.Runtime.Serialization"/>
+    <Reference Include="System.Net.Http"/>
+    <Reference Include="System.Windows.Forms"/>
+    <Reference Include="System.Drawing"/>
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all"/>
   </ItemGroup>
 </Project>

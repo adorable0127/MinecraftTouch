@@ -36,16 +36,18 @@ internal static class GameWindowDiscovery
                 if (pid == 0 || pid == ownPid) return true;
                 var title = new StringBuilder(1024);
                 GetWindowText(hwnd, title, title.Capacity);
-                if (title.Length == 0) return true;
+                
                 var windowClass = new StringBuilder(256);
                 GetClassName(hwnd, windowClass, windowClass.Capacity);
                 using var process = Process.GetProcessById((int)pid);
                 var name = process.ProcessName;
                 var java = name.Equals("java", StringComparison.OrdinalIgnoreCase) || name.Equals("javaw", StringComparison.OrdinalIgnoreCase);
-                var likely = java && (title.ToString().IndexOf("minecraft", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                var backend = GameBackendDetection.Detect(windowClass.ToString());
+                if (title.Length == 0 && backend == MinecraftTouch.Models.GameInputBackendKind.Auto) return true;
+                var likely = java && (backend != MinecraftTouch.Models.GameInputBackendKind.Auto || title.ToString().IndexOf("minecraft", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     windowClass.ToString().Equals("GLFW30", StringComparison.OrdinalIgnoreCase) ||
                     windowClass.ToString().StartsWith("LWJGL", StringComparison.OrdinalIgnoreCase));
-                result.Add(new Candidate((int)pid, hwnd, title.ToString(), name, likely));
+                result.Add(new Candidate((int)pid, hwnd, title.Length == 0 ? $"{name} [{windowClass}]" : title.ToString(), name, likely));
             }
             catch { /* A window may disappear or deny process access during enumeration. */ }
             return true;

@@ -78,6 +78,10 @@ public class TouchOverlayService
         Changed?.Invoke();
     }
 
+    public static void ApplySettings(ToolSettings settings)
+    {
+        foreach (var session in Sessions.Values.ToList()) session.Window?.ApplySettings(settings);
+    }
     private static bool IsCurrent(OverlaySession session)
         => Sessions.TryGetValue(session.Info, out var current) && ReferenceEquals(current, session);
 
@@ -122,6 +126,7 @@ public class TouchOverlayService
             if (!IsCurrent(session) || session.Info.HasExited) return;
 
             var overlay = new TouchOverlayWindow(hwnd, buttonScale, opacityPercent, sensitivity);
+            overlay.ApplySettings(SettingsStore.Current);
             session.Window = overlay;
             session.ClosedHandler = (_, _) => StopSession(session, closeWindow: false);
             overlay.Closed += session.ClosedHandler;

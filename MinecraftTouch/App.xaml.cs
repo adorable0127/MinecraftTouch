@@ -8,7 +8,8 @@ namespace MinecraftTouch;
 public partial class App : Application
 {
     public const string DisplayName = "我的世界java版触屏工具 --by xztx127";
-    public const string Version = "1.0.0";
+    /// <summary>应用声明版本；界面和更新检查共用，并与项目、程序集及清单版本一致。</summary>
+    public const string Version = "1.1.0";
     private Mutex? _singleInstance;
     private bool _ownsMutex;
     protected override void OnStartup(StartupEventArgs e)

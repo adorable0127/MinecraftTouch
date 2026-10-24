@@ -26,6 +26,7 @@ public partial class TouchOverlayWindow : Window
         IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_LAYERED = 0x00080000;
@@ -37,6 +38,8 @@ public partial class TouchOverlayWindow : Window
     private static readonly IntPtr HWND_TOPMOST = new(-1);
 
     private readonly IntPtr _gameHwnd;
+    private GameInputBackend _backend;
+    private GameInputBackendKind _backendPreference;
     private IntPtr _overlayHwnd;
     private HwndSource? _source;
     private readonly DispatcherTimer _followTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
@@ -45,29 +48,25 @@ public partial class TouchOverlayWindow : Window
     private readonly Dictionary<ushort, int> _keyReferences = new();
     private readonly Dictionary<TouchInputInjector.MouseButton, int> _buttonReferences = new();
     private readonly Dictionary<Border, (ushort[] Keys, TouchInputInjector.MouseButton? Button)> _activeBindings = new();
-    private readonly double _buttonScale;
+    private double _buttonScale;
+    private TouchpadPreferences _preferences = new();
     private bool _releasingHeld;
     private bool _settingsOpen;
-    private long _explicitModeUntil;
     private long _menuTransitionUntil;
     private readonly Dictionary<int, (TouchDevice Device, Border Key)> _touchKeys = new();
     private readonly List<Border> _keys = new();
     private Border? _mouseKey;
     private (int Left, int Top, int Width, int Height)? _lastClientBounds;
-    private long _foregroundMissingSince = -1;
+    private long _foregroundLostSince = -1;
+    private const int ForegroundLossGraceMilliseconds = 450;
 
     // 光标探测最多同时进行一次，且只在后台等待游戏；绝不从触摸事件里同步询问游戏。
     private bool _cursorProbePending;
     private long _nextCursorProbeAt;
     private int _inputGeneration;
-    private bool? _candidateMenuMode;
-    private long _candidateModeSince;
     private long _modeChangeAllowedAfter;
-    private const int GameModeStabilityMilliseconds = 300;
-    private const int MenuModeStabilityMilliseconds = 1000;
     private const int ContactSettleMilliseconds = 180;
-    private long _menuRequestedUntil;
-    private bool _hasObservedMenu;
+    private readonly GameInputModeTracker _inputMode = new();
 
     // 一根手指负责菜单指针/视角，其他手指仍可独立按住虚拟键。
     private TouchDevice? _viewTouch;
@@ -79,9 +78,9 @@ public partial class TouchOverlayWindow : Window
     private bool _menuPointerDown;
     private Point _menuPointerScreen;
     private bool _menuCarryDrag;
-    private const double MenuDragThreshold = 12;
-    private const int MenuPickUpHoldMilliseconds = 350;
-    private bool _menuMode = true;
+    // 初始为菜单态；未知采样保留原状态。只有确认抓取视角后才显示世界控制按钮。
+    private bool IsMenuMode => _inputMode.IsMenu;
+    private bool NativeMenuPassThrough => !_hidden && IsMenuMode && _backend.NativeMenuTouch;
     private bool _hidden;
     private bool _closingDown;
     private double _sensitivity;
@@ -97,6 +96,8 @@ public partial class TouchOverlayWindow : Window
     {
         InitializeComponent();
         _gameHwnd = gameHwnd;
+        _backendPreference = SettingsStore.Current.InputBackend;
+        _backend = GameInputBackend.Create(gameHwnd, _backendPreference);
         _sensitivity = sensitivity <= 0 ? 1.4 : sensitivity;
         _buttonScale = !Compatibility.IsFinite(buttonScale) || buttonScale <= 0 ? 1.0 : buttonScale;
         RootGrid.Opacity = Compatibility.Clamp(opacityPercent <= 0 ? 85 : opacityPercent, 20, 100) / 100.0;
@@ -117,6 +118,22 @@ public partial class TouchOverlayWindow : Window
         Closed += (_, _) => Teardown();
     }
 
+    public void ApplySettings(ToolSettings settings)
+    {
+        if (_closingDown) return;
+        ReleaseHeld();
+        if (_backendPreference != settings.InputBackend)
+        {
+            _backendPreference = settings.InputBackend;
+            _backend = GameInputBackend.Create(_gameHwnd, _backendPreference);
+        }
+        _preferences = settings.Touchpad.Copy();
+        _buttonScale = settings.TouchOverlayButtonScale;
+        _sensitivity = settings.TouchOverlayLookSensitivity;
+        RootGrid.Opacity = settings.TouchOverlayOpacityPercent / 100;
+        RebuildControls();
+    }
+    private SolidColorBrush KeyBackground() => new(Color.FromArgb((byte)(_preferences.KeyFillOpacity * 2.55), 18, 30, 44));
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
@@ -125,13 +142,14 @@ public partial class TouchOverlayWindow : Window
         SetWindowLong(_overlayHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED);
         _source = HwndSource.FromHwnd(_overlayHwnd);
         _source?.AddHook(WindowProc);
+        ApplyOverlayVisibility();
     }
 
-    /// <summary>被动观察游戏的鼠标约束；不向尚在启动/加载中的游戏发送光标控制消息。</summary>
+    /// <summary>只在空闲后台读取前台游戏的光标和约束；不从触摸事件中等待游戏。</summary>
     private bool? ReadGameCursorMode()
     {
         if (!IsGameForeground) return null;
-        var mode = TouchInputInjector.ReadGameMenuMode(_gameHwnd, _hasObservedMenu);
+        var mode = _backend.ReadMenuMode();
         return IsGameForeground ? mode : null;
     }
 
@@ -183,26 +201,34 @@ public partial class TouchOverlayWindow : Window
         if (_closingDown || _settingsOpen) return;
         if (_gameHwnd == IntPtr.Zero || !IsWindow(_gameHwnd)) { Close(); return; }
         var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero && !IsIconic(_gameHwnd))
+        var now = Compatibility.TickCount64;
+        if (IsIconic(_gameHwnd))
         {
-            // 窗口切换期间 GetForegroundWindow 可短暂返回 0；不要一次采样就撤销全部触点。
-            ResetModeCandidate();
-            if (_foregroundMissingSince < 0) _foregroundMissingSince = Compatibility.TickCount64;
-            if (Compatibility.TickCount64 - _foregroundMissingSince < 1000) return;
-        }
-        else _foregroundMissingSince = -1;
-
-        if (foreground != _gameHwnd || IsIconic(_gameHwnd))
-        {
-            if (Visibility != Visibility.Hidden)
-            {
-                ReleaseHeld();
-                Visibility = Visibility.Hidden;
-                _lastClientBounds = null;
-            }
-            TouchMousePromotionFilter.Disable(_overlayHwnd);
+            _foregroundLostSince = -1;
+            HideForForegroundLoss();
             return;
         }
+
+        if (foreground == IntPtr.Zero)
+        {
+            // 未知前台不等于游戏失焦；全屏重建较慢时也保留已显示的悬浮层。
+            // 只有确认切到其他窗口或最小化后才隐藏。
+            _foregroundLostSince = -1;
+            ResetModeCandidate();
+            return;
+        }
+
+        if (foreground != _gameHwnd)
+        {
+            // 某些输入法、系统 UI、驱动叠层会让前台 HWND 瞬间跳走几十到几百毫秒。
+            // 给真正的 Alt+Tab 一个很短的确认期，同时保证游戏仍在前台时按钮不会闪退。
+            ResetModeCandidate();
+            if (_foregroundLostSince < 0) _foregroundLostSince = now;
+            if (now - _foregroundLostSince < ForegroundLossGraceMilliseconds) return;
+            HideForForegroundLoss();
+            return;
+        }
+        _foregroundLostSince = -1;
 
         // 全屏切换/调整尺寸期间客户区可能短暂不可读；保留上一帧，不让虚拟键闪退。
         if (!TouchInputInjector.TryGetClientAreaOnScreen(_gameHwnd, out var left, out var top, out var right, out var bottom) ||
@@ -218,15 +244,26 @@ public partial class TouchOverlayWindow : Window
             if (SetWindowPos(_overlayHwnd, HWND_TOPMOST, left, top, bounds.Width, bounds.Height, SWP_NOACTIVATE))
                 _lastClientBounds = bounds;
         }
-        if (_hidden) TouchMousePromotionFilter.Disable(_overlayHwnd);
+        if (_hidden || NativeMenuPassThrough) TouchMousePromotionFilter.Disable(_overlayHwnd);
         else TouchMousePromotionFilter.Enable(_gameHwnd, _overlayHwnd, OnPhysicalKeyDown);
         SyncInputMode();
+    }
+
+    private void HideForForegroundLoss()
+    {
+        if (Visibility != Visibility.Hidden)
+        {
+            ReleaseHeld();
+            Visibility = Visibility.Hidden;
+            _lastClientBounds = null;
+        }
+        TouchMousePromotionFilter.Disable(_overlayHwnd);
     }
 
     private void ResetModeCandidate()
     {
         _inputGeneration++;
-        _candidateMenuMode = null;
+        _inputMode.ResetCandidate();
         _modeChangeAllowedAfter = Compatibility.TickCount64 + ContactSettleMilliseconds;
     }
 
@@ -234,7 +271,7 @@ public partial class TouchOverlayWindow : Window
     {
         var now = Compatibility.TickCount64;
         if (_closingDown || _hidden || !IsVisible || !IsGameForeground || HasActiveContact ||
-            _cursorProbePending || now < _nextCursorProbeAt || now < _modeChangeAllowedAfter || now < _explicitModeUntil) return;
+            _cursorProbePending || now < _nextCursorProbeAt || now < _modeChangeAllowedAfter) return;
 
         var generation = _inputGeneration;
         _cursorProbePending = true;
@@ -245,43 +282,33 @@ public partial class TouchOverlayWindow : Window
             // 探测期间开始过新手势、隐藏过窗口或切走过游戏的结果不能再用于清理输入。
             if (_closingDown || _hidden || !IsVisible || !IsGameForeground ||
                 HasActiveContact || generation != _inputGeneration) return;
-            if (menu == true) _hasObservedMenu = true;
-            if (!menu.HasValue || menu.Value == _menuMode)
-            {
-                _candidateMenuMode = null;
-                return;
-            }
-
             now = Compatibility.TickCount64;
-            if (_candidateMenuMode != menu)
-            {
-                _candidateMenuMode = menu;
-                _candidateModeSince = now;
-                return;
-            }
-            // 用户主动按菜单键时迅速响应；自动隐藏按键需要持续一秒的可靠菜单证据。
-            var stability = menu.Value
-                ? (now < _menuRequestedUntil ? 100 : MenuModeStabilityMilliseconds)
-                : GameModeStabilityMilliseconds;
-            if (now - _candidateModeSince < stability) return;
+            if (!_inputMode.Observe(menu, now)) return;
 
             ReleaseHeld();
-            _menuMode = menu.Value;
             ApplyOverlayVisibility();
         }
-        catch { _candidateMenuMode = null; }
+        catch { _inputMode.ResetCandidate(); }
         finally { _cursorProbePending = false; }
     }
 
     private void ApplyOverlayVisibility()
     {
-        ViewPad.Visibility = _hidden ? Visibility.Collapsed : Visibility.Visible;
-        ControlCanvas.Visibility = _hidden ? Visibility.Collapsed : Visibility.Visible;
+        ViewPad.Visibility = _hidden || NativeMenuPassThrough ? Visibility.Collapsed : Visibility.Visible;
+        // 菜单、加载和状态未确认期间不显示任何底部/世界控制键，Always 也不能绕过。
+        ControlCanvas.Visibility = _hidden || IsMenuMode ? Visibility.Collapsed : Visibility.Visible;
+        if (_overlayHwnd != IntPtr.Zero)
+        {
+            var style = GetWindowLong(_overlayHwnd, GWL_EXSTYLE);
+            var next = NativeMenuPassThrough ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT;
+            if (next != style) SetWindowLong(_overlayHwnd, GWL_EXSTYLE, next);
+            if (NativeMenuPassThrough) TouchMousePromotionFilter.Disable(_overlayHwnd);
+        }
         foreach (var key in _keys)
         {
             if (ReferenceEquals(key, RestoreKey) || key.Tag is not TouchControlDefinition c) continue;
             key.Visibility = c.Enabled && (c.Visibility == TouchControlVisibility.Always ||
-                (c.Visibility == TouchControlVisibility.Menu) == _menuMode) ? Visibility.Visible : Visibility.Collapsed;
+                (c.Visibility == TouchControlVisibility.Menu) == IsMenuMode) ? Visibility.Visible : Visibility.Collapsed;
         }
         RestoreKey.Visibility = _hidden ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -305,8 +332,12 @@ public partial class TouchOverlayWindow : Window
                 Name = "Touch_" + System.Text.RegularExpressions.Regex.Replace(control.Id, "[^a-zA-Z0-9_]", "_"),
                 Style = (Style)FindResource(control.Height <= 40 ? "SmallKeyStyle" : "PadKeyStyle"),
                 Margin = new Thickness(0), Tag = control,
+                CornerRadius = new CornerRadius(_preferences.CornerRadius),
+                BorderThickness = new Thickness(_preferences.BorderWidth),
+                Background = KeyBackground(),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(170, 140, 210, 200)),
                 ToolTip = control.Mode == TouchControlMode.Command ? control.Label : control.Binding,
-                Child = new TextBlock { Text = control.Label.Replace("\\n", "\n"),
+                Child = new TextBlock { Text = control.Label.Replace("\\n", "\n"), FontSize = _preferences.FontSize,
                     Style = (Style)FindResource(control.Height <= 40 ? "SmallKeyTextStyle" : "KeyTextStyle") }
             };
             ControlCanvas.Children.Add(key);
@@ -402,7 +433,8 @@ public partial class TouchOverlayWindow : Window
     {
         if (_releasingHeld || (down && (_closingDown || !IsGameForeground))) return;
         if (sender.Tag is not TouchControlDefinition control) return;
-        sender.Opacity = down ? 0.55 : 1.0;
+        sender.Opacity = down ? 0.76 : 1.0;
+        MotionService.Press(sender, down);
         var name = control.Binding.Trim().ToUpperInvariant();
         if (control.Mode == TouchControlMode.Command)
         {
@@ -413,7 +445,7 @@ public partial class TouchOverlayWindow : Window
         {
             if (!down) return;
             if (control.MenuAction != TouchMenuAction.None) ApplyMenuAction(control.MenuAction);
-            if (name is "WHEEL_UP" or "WHEEL_DOWN") TouchInputInjector.MouseWheel(name == "WHEEL_UP" ? 1 : -1);
+            if (name is "WHEEL_UP" or "WHEEL_DOWN") _backend.Wheel(name == "WHEEL_UP" ? 1 : -1);
             else { AcquireBinding(sender, name); ReleaseBinding(sender); }
             return;
         }
@@ -424,8 +456,8 @@ public partial class TouchOverlayWindow : Window
         }
         if (!down) return;
         if (_activeBindings.ContainsKey(sender)) ReleaseBinding(sender); else AcquireBinding(sender, name);
-        sender.Background = new SolidColorBrush(_activeBindings.ContainsKey(sender)
-            ? Color.FromArgb(0xB3, 0x2E, 0x7D, 0x32) : Color.FromArgb(0x66, 0, 0, 0));
+        sender.Background = _activeBindings.ContainsKey(sender)
+            ? new SolidColorBrush(Color.FromArgb(210, 20, 130, 110)) : KeyBackground();
         sender.Opacity = 1;
     }
 
@@ -448,7 +480,7 @@ public partial class TouchOverlayWindow : Window
         if (button is { } b)
         {
             _buttonReferences.TryGetValue(b, out var count); _buttonReferences[b] = count + 1;
-            if (count == 0) { _heldButtons.Add(b); TouchInputInjector.MouseDown(b); }
+            if (count == 0) { _heldButtons.Add(b); _backend.Button(b, true); }
         }
     }
 
@@ -464,21 +496,18 @@ public partial class TouchOverlayWindow : Window
         if (binding.Button is { } b && _buttonReferences.TryGetValue(b, out var references))
         {
             if (references > 1) _buttonReferences[b] = references - 1;
-            else { _buttonReferences.Remove(b); _heldButtons.Remove(b); TouchInputInjector.MouseUp(b); }
+            else { _buttonReferences.Remove(b); _heldButtons.Remove(b); _backend.Button(b, false); }
         }
     }
 
     private void ApplyMenuAction(TouchMenuAction action)
     {
-        var menu = action == TouchMenuAction.Open || (action == TouchMenuAction.Toggle && !_menuMode);
         ReleaseHeld();
-        _menuMode = menu;
-        if (menu) _hasObservedMenu = true;
         // 等待游戏处理刚注入的键；期间不发送绝对鼠标移动，以免变成视角跳转。
-        _menuTransitionUntil = Compatibility.TickCount64 + 180;
-        _explicitModeUntil = Compatibility.TickCount64 + 650;
-        _menuRequestedUntil = Compatibility.TickCount64 + 2000;
-        ApplyOverlayVisibility();
+        var now = Compatibility.TickCount64;
+        _menuTransitionUntil = now + GameInputModeTracker.MenuActionSettleMilliseconds;
+        // 按键可能被忽略、重绑定或用于关闭子菜单。必须等游戏确认，不直接翻转显示状态。
+        _inputMode.Request(action, now);
     }
 
     private void OnPhysicalKeyDown(ushort vk)
@@ -495,12 +524,16 @@ public partial class TouchOverlayWindow : Window
     {
         switch (command)
         {
-            case "SENS+": _sensitivity = Math.Min(4.0, _sensitivity + 0.2); break;
-            case "SENS-": _sensitivity = Math.Max(0.4, _sensitivity - 0.2); break;
+            case "SENS+": _sensitivity = Math.Min(10.0, _sensitivity + _preferences.SensitivityStep); break;
+            case "SENS-": _sensitivity = Math.Max(0.05, _sensitivity - _preferences.SensitivityStep); break;
             case "GRAB": if (_gameHwnd != IntPtr.Zero) SetForegroundWindow(_gameHwnd); break;
             case "HIDE": SetHidden(!_hidden); break;
             case "SHOW": SetHidden(false); break;
-            case "MENU": ApplyMenuAction(TouchMenuAction.Toggle); break;
+            case "MENU":
+                ReleaseHeld();
+                _inputMode.ToggleManually(Compatibility.TickCount64);
+                ApplyOverlayVisibility();
+                break;
             case "KEYBOARD":
                 ReleaseHeld();
                 try { ScreenKeyboardService.Show(); }
@@ -536,7 +569,7 @@ public partial class TouchOverlayWindow : Window
         _hidden = hidden;
         SyncInputMode();
         ApplyOverlayVisibility();
-        if (hidden || !IsGameForeground) TouchMousePromotionFilter.Disable(_overlayHwnd);
+        if (hidden || NativeMenuPassThrough || !IsGameForeground) TouchMousePromotionFilter.Disable(_overlayHwnd);
         else TouchMousePromotionFilter.Enable(_gameHwnd, _overlayHwnd, OnPhysicalKeyDown);
     }
 
@@ -547,13 +580,11 @@ public partial class TouchOverlayWindow : Window
         e.Handled = true;
         if (_hidden || _closingDown || !IsGameForeground || _viewTouch != null) return;
         if (Compatibility.TickCount64 < _menuTransitionUntil) return;
-        // 双向同步：关闭背包后的第一根手指就恢复相对视角，不再因旧菜单状态拒绝操作。
-        var menu = TouchInputInjector.ReadGameMenuMode(_gameHwnd, _hasObservedMenu);
-        if (Compatibility.TickCount64 >= _explicitModeUntil && menu.HasValue && menu.Value != _menuMode)
+        // 关闭背包后的第一根手指可以立即恢复视角；单次落指样本绝不反向隐藏游戏按键。
+        var game = _backend.ReadCapturedMode();
+        if (_inputMode.ObserveAtContact(game, Compatibility.TickCount64))
         {
             ReleaseHeld();
-            _menuMode = menu.Value;
-            if (_menuMode) _hasObservedMenu = true;
             ApplyOverlayVisibility();
         }
         ResetModeCandidate();
@@ -561,13 +592,15 @@ public partial class TouchOverlayWindow : Window
         _viewDragStart = _viewDragLast = e.GetTouchPoint(ViewPad).Position;
         _viewDragTime = DateTime.UtcNow;
         _viewDragMoved = false;
-        _viewDragIsMenu = _menuMode;
+        _viewDragIsMenu = IsMenuMode;
         _menuCarryDrag = false;
         _lookRemainderX = _lookRemainderY = 0;
         if (!ViewPad.CaptureTouch(e.TouchDevice)) { _viewTouch = null; return; }
         if (_viewDragIsMenu)
         {
-            if (!MoveMenuPointer(_viewDragStart) || !PressMenuPointer()) CancelViewGesture();
+            // 菜单/背包采用真正的“触点即指针”：落指只把光标放到手指下面，
+            // 不立刻保持鼠标按下。普通点按因此不会再触发 GLFW/Windows 的鼠标捕获争抢。
+            if (!MoveMenuPointer(_viewDragStart)) CancelViewGesture();
         }
     }
 
@@ -620,14 +653,17 @@ public partial class TouchOverlayWindow : Window
             return;
         }
         var point = e.GetTouchPoint(ViewPad).Position;
-        var moved = (point - _viewDragStart).Length >= MenuDragThreshold;
-        if (_viewDragIsMenu && !_viewDragMoved && moved && _menuPointerDown &&
-            (DateTime.UtcNow - _viewDragTime).TotalMilliseconds >= MenuPickUpHoldMilliseconds)
+        var moved = (point - _viewDragStart).Length >= (_viewDragIsMenu ? _preferences.MenuDragDistance : _preferences.TapDistance);
+        if (_viewDragIsMenu && !_menuCarryDrag && moved &&
+            (DateTime.UtcNow - _viewDragTime).TotalMilliseconds >= _preferences.MenuHoldMilliseconds)
         {
-            // Java 背包的拿起和放下通常是两次点击。长按后再拖动时，先在原位置
-            // 完成第一次点击，物品随指针移动，松手时在目标格完成第二次点击。
-            // 立即开始拖动仍保持原生按住行为，用于创造栏滚动条、菜单滑块和分配物品。
-            ReleaseMenuPointer();
+            // 普通菜单点按永不保持鼠标按下；只有明确“长按 + 拖动”才启用原生拖拽。
+            // 从最初落指位置开始按下，再移动到当前触点，可继续操作滑块、滚动条和拖动物品。
+            if (!MoveMenuPointer(_viewDragStart) || !PressMenuPointer())
+            {
+                CancelViewGesture();
+                return;
+            }
             _menuCarryDrag = true;
         }
         if (moved) _viewDragMoved = true;
@@ -648,20 +684,28 @@ public partial class TouchOverlayWindow : Window
             return;
         }
         var point = e.GetTouchPoint(ViewPad).Position;
-        var tap = !_viewDragIsMenu && !_viewDragMoved && (point - _viewDragStart).Length < 12 &&
-            (DateTime.UtcNow - _viewDragTime).TotalMilliseconds < 300;
+        var menuGesture = _viewDragIsMenu;
+        var tap = _preferences.TapToAttack && !menuGesture && !_viewDragMoved && (point - _viewDragStart).Length < _preferences.TapDistance &&
+            (DateTime.UtcNow - _viewDragTime).TotalMilliseconds < _preferences.TapMilliseconds;
         if (_viewDragIsMenu)
         {
             if (!MoveMenuPointer(point)) { CancelViewGesture(); return; }
-            // 只有真正的长按搬运手势才补放置点击，普通单击与原生拖动绝不多点一次。
-            // 移出游戏窗口后松手保留拿起状态，不向窗口外投递放置/丢弃点击。
-            if (_menuCarryDrag && _viewDragMoved && IsMenuPointerInsideGame())
-                PressMenuPointer();
+            if (_menuCarryDrag)
+            {
+                // 长按拖动：在手指当前位置正常松开鼠标。
+                ReleaseMenuPointer();
+            }
+            else if (IsMenuPointerInsideGame())
+            {
+                // 普通点按：只在当前位置发送一次完整点击。背包格子与 ESC 菜单都是“点哪就是哪”。
+                ClickMenuPointer();
+            }
         }
         CancelViewGesture();
+        if (menuGesture) RefreshInputModeAfterMenuInteraction();
         // 菜单不使用短按判定：停留、滑块拖动、下拉选择也必须有对应的按下/抬起。
         if (tap && !_heldButtons.Contains(TouchInputInjector.MouseButton.Left))
-            TouchInputInjector.MouseClick(TouchInputInjector.MouseButton.Left);
+            _backend.Click(TouchInputInjector.MouseButton.Left);
     }
 
     private bool MoveMenuPointer(Point point)
@@ -679,6 +723,28 @@ public partial class TouchOverlayWindow : Window
         _menuPointerDown = TouchInputInjector.MenuLeftButton(_gameHwnd,
             (int)Math.Round(_menuPointerScreen.X), (int)Math.Round(_menuPointerScreen.Y), true);
         return _menuPointerDown;
+    }
+
+    private bool ClickMenuPointer()
+    {
+        if (_menuPointerDown) return false;
+        var x = (int)Math.Round(_menuPointerScreen.X);
+        var y = (int)Math.Round(_menuPointerScreen.Y);
+        if (!TouchInputInjector.MenuLeftButton(_gameHwnd, x, y, true)) return false;
+        TouchInputInjector.MenuLeftButton(_gameHwnd, x, y, false);
+        return true;
+    }
+
+    private void RefreshInputModeAfterMenuInteraction()
+    {
+        // “回到游戏 / 进入存档 / 进入服务器”会在一次菜单点击后立刻改变鼠标抓取状态。
+        // 清掉打开菜单时的短暂模式锁，允许定时探测和下一次落指立即恢复相对视角。
+        var now = Compatibility.TickCount64;
+        _inputGeneration++;
+        _inputMode.AfterMenuInteraction();
+        _menuTransitionUntil = 0;
+        _modeChangeAllowedAfter = now + 80;
+        _nextCursorProbeAt = now + 80;
     }
 
     private void ReleaseMenuPointer()
@@ -700,13 +766,13 @@ public partial class TouchOverlayWindow : Window
     private void ApplyLook(Vector screenDelta)
     {
         // PointToScreen 已包含窗口 DPI 与按钮缩放，不能再乘一次 DPI。
-        var fx = screenDelta.X * _sensitivity + _lookRemainderX;
-        var fy = screenDelta.Y * _sensitivity + _lookRemainderY;
+        var fx = screenDelta.X * _sensitivity * _preferences.HorizontalMultiplier * (_preferences.InvertHorizontal ? -1 : 1) + _lookRemainderX;
+        var fy = screenDelta.Y * _sensitivity * _preferences.VerticalMultiplier * (_preferences.InvertVertical ? -1 : 1) + _lookRemainderY;
         var dx = (int)Math.Truncate(fx);
         var dy = (int)Math.Truncate(fy);
         _lookRemainderX = fx - dx;
         _lookRemainderY = fy - dy;
-        TouchInputInjector.MouseMoveRelative(Compatibility.Clamp(dx, -250, 250), Compatibility.Clamp(dy, -250, 250));
+        _backend.MoveLook(Compatibility.Clamp(dx, -250, 250), Compatibility.Clamp(dy, -250, 250));
     }
 
     private void CancelViewGesture()
@@ -730,7 +796,8 @@ public partial class TouchOverlayWindow : Window
         {
             ResetModeCandidate();
             CancelViewGesture();
-            TouchInputInjector.ReleaseAll(_heldKeys, _heldButtons);
+            TouchInputInjector.ReleaseAll(_heldKeys, Array.Empty<TouchInputInjector.MouseButton>());
+            foreach (var button in _heldButtons.ToArray()) _backend.Button(button, false);
             _heldKeys.Clear(); _heldButtons.Clear();
             _keyReferences.Clear(); _buttonReferences.Clear(); _activeBindings.Clear();
             var touches = _touchKeys.Values.ToList();
@@ -741,8 +808,9 @@ public partial class TouchOverlayWindow : Window
             foreach (var key in _keys)
             {
                 key.Opacity = 1.0;
+                MotionService.Reset(key);
                 if (key.Tag is TouchControlDefinition { Mode: TouchControlMode.Toggle })
-                    key.Background = new SolidColorBrush(Color.FromArgb(0x66, 0, 0, 0));
+                    key.Background = KeyBackground();
             }
         }
         finally { _releasingHeld = false; }

@@ -109,6 +109,29 @@ internal static class TouchInputInjector
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref CURSORINFO pci);
 
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, IntPtr wParam,
+        IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        [MarshalAs(UnmanagedType.Bool)] public bool IsIcon;
+        public uint HotspotX, HotspotY;
+        public IntPtr MaskBitmap, ColorBitmap;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetIconInfo(IntPtr cursor, out ICONINFO info);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr cursor, int width, int height,
+        uint step, IntPtr backgroundBrush, uint flags);
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr obj);
+
+    private static readonly object CursorImageCacheLock = new();
+    private static readonly Dictionary<IntPtr, bool> CursorImageCache = new();
+
     [DllImport("user32.dll")]
     private static extern bool GetClipCursor(out RECT rect);
 
@@ -173,7 +196,7 @@ internal static class TouchInputInjector
     }
 
     /// <summary>把被悬浮层截获的原生鼠标消息交给游戏，避免模拟点击再次触发悬浮层。
-    /// 不再注入一次相对位移：游戏已收到 SendInput 的 Raw Input，重复注入会加倍转动。</summary>
+    /// 不再注入一次相对位移：Raw Input 是否接收由系统和游戏决定；这里只转交命中悬浮层的原窗口消息。</summary>
     public static void ForwardMouseMessage(IntPtr source, IntPtr game, int message, IntPtr wParam, IntPtr lParam)
     {
         if (game == IntPtr.Zero || !TryGetMouseMessagePosition(source, message, lParam, out var x, out var y)) return;
@@ -207,6 +230,27 @@ internal static class TouchInputInjector
         if ((GetKeyState(0x10) & 0x8000) != 0) flags |= 0x0004; // MK_SHIFT
         if ((GetKeyState(0x11) & 0x8000) != 0) flags |= 0x0008; // MK_CONTROL
         var packed = unchecked((int)((uint)(ushort)point.x | ((uint)(ushort)point.y << 16)));
+        return PostMessage(game, message, new IntPtr(flags), new IntPtr(packed));
+    }
+
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
+
+    /// <summary>GLFW 按钮/滚轮直接发给所属游戏，松开不依赖当前前台窗口。</summary>
+    public static bool PostGlfwMouseMessage(IntPtr game, uint message, int buttonFlags, int notches = 0)
+    {
+        if (game == IntPtr.Zero) return false;
+        // 退出/切走时仍必须发送抬起；不能让位置读取失败阻止清理。
+        var up = message is 0x0202 or 0x0205 or 0x0208;
+        if (!GetCursorPos(out var point) && !up) return false;
+        if (message != 0x020A && !ScreenToClient(game, ref point))
+        {
+            if (!up) return false;
+            point = default;
+        }
+        if ((GetKeyState(0x10) & 0x8000) != 0) buttonFlags |= 0x0004;
+        if ((GetKeyState(0x11) & 0x8000) != 0) buttonFlags |= 0x0008;
+        var packed = unchecked((int)((uint)(ushort)point.x | ((uint)(ushort)point.y << 16)));
+        var flags = unchecked((int)((uint)(ushort)buttonFlags | ((uint)(ushort)(notches * 120) << 16)));
         return PostMessage(game, message, new IntPtr(flags), new IntPtr(packed));
     }
 
@@ -303,6 +347,45 @@ internal static class TouchInputInjector
         SendInput(1, in input, InputSize);
     }
 
+    /// <summary>
+    /// GLFW 非原始输入兼容路径：只使用当前系统光标 + 小幅手指增量。
+    /// 与菜单的“手指落点即鼠标位置”无关，不主动居中、约束或抓取鼠标。
+    /// 用绝对编码的系统事件避开相对 SendInput 路径；仍只发送一份移动，
+    /// 命中悬浮层后由签名消息转交 GLFW。Raw Input 不接受该输入时需在游戏内关闭。
+    /// </summary>
+    public static bool GlfwMoveCursorDelta(IntPtr game, int dx, int dy)
+    {
+        if (dx == 0 && dy == 0) return true;
+        if (game == IntPtr.Zero || GetForegroundWindow() != game || !GetCursorPos(out var cursor)) return false;
+        if (!TryGetClientAreaOnScreen(game, out var clientLeft, out var clientTop,
+                out var clientRight, out var clientBottom)) return false;
+        // 切屏/切换菜单时落在客户区外的光标不能被拉回世界，避免突然跳视角。
+        if (cursor.x < clientLeft || cursor.x >= clientRight || cursor.y < clientTop || cursor.y >= clientBottom)
+            return false;
+        var left = GetSystemMetrics(76);
+        var top = GetSystemMetrics(77);
+        var width = GetSystemMetrics(78);
+        var height = GetSystemMetrics(79);
+        if (width <= 0 || height <= 0) return false;
+        var x = Compatibility.Clamp((long)cursor.x + dx - left, 0, width - 1);
+        var y = Compatibility.Clamp((long)cursor.y + dy - top, 0, height - 1);
+        var input = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = (int)(((2 * x + 1) * 65536) / (2L * width)),
+                    dy = (int)(((2 * y + 1) * 65536) / (2L * height)),
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | 0x2000u,
+                    dwExtraInfo = Signature
+                }
+            }
+        };
+        return GetForegroundWindow() == game && SendInput(1, in input, InputSize) == 1;
+    }
+
     /// <summary>滚轮：用于切换快捷栏物品。notches 为正=向上滚（上一格）。</summary>
     public static void MouseWheel(int notches)
     {
@@ -373,38 +456,120 @@ internal static class TouchInputInjector
     }
 
     /// <summary>
-    /// 只观察游戏已经建立的鼠标约束，不主动抓取/隐藏/移动鼠标。
-    /// 加载画面隐藏光标不等于进入世界：还必须确认光标被约束在游戏客户区内。
-    /// true=菜单，false=游戏视角，null=状态不明确，调用方保留已确认的模式。
+    /// 在后台让前台游戏刷新自身的客户区光标，然后观察已有鼠标约束。
+    /// 不注入鼠标移动、不改变抓取、不抢焦点；游戏无响应最多等待 40ms。
+    /// true=游戏确认菜单，false=已抓取游戏视角，null=未知，保留已确认模式。
     /// </summary>
-    public static bool? ReadGameMenuMode(IntPtr gameHwnd, bool allowFullscreenCapture = false)
+    public static bool? ReadGameMenuMode(IntPtr gameHwnd, bool glfw = false)
     {
+        if (gameHwnd == IntPtr.Zero || GetForegroundWindow() != gameHwnd) return null;
+        const uint WM_SETCURSOR = 0x0020;
+        const uint SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020;
+        // LOWORD=HTCLIENT，HIWORD=WM_MOUSEMOVE。只请游戏重设其本来就要使用的光标。
+        var refreshed = SendMessageTimeout(gameHwnd, WM_SETCURSOR, gameHwnd, new IntPtr(0x02000001),
+            SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, 40, out var result) != IntPtr.Zero && result != UIntPtr.Zero;
+        return ReadCursorMode(gameHwnd, refreshed, inspectImage: true, glfw: glfw);
+    }
+
+    /// <summary>触摸回调只做本地读取；不等待游戏，且不能返回进入菜单的依据。</summary>
+    public static bool? ReadCapturedGameMode(IntPtr gameHwnd) => ReadCursorMode(gameHwnd, false, inspectImage: true);
+
+    private static bool? ReadCursorMode(IntPtr gameHwnd, bool refreshedByGame, bool inspectImage, bool glfw = false)
+    {
+        if (gameHwnd == IntPtr.Zero || GetForegroundWindow() != gameHwnd) return null;
         if (!TryGetClientAreaOnScreen(gameHwnd, out var left, out var top, out var right, out var bottom) ||
             right <= left || bottom <= top || !GetClipCursor(out var clip)) return null;
         var confined = clip.Right > clip.Left && clip.Bottom > clip.Top &&
             clip.Left >= left && clip.Top >= top && clip.Right <= right && clip.Bottom <= bottom;
         var desktopLeft = GetSystemMetrics(76);
         var desktopTop = GetSystemMetrics(77);
-        // 全屏客户区可能与整个桌面相同；默认的桌面矩形不是游戏抓取的证据。
+        // 全屏客户区可能与整个桌面相同，必须同时读取游戏光标，不能仅凭桌面矩形判断。
         var wholeDesktop = clip.Left == desktopLeft && clip.Top == desktopTop &&
             clip.Right == desktopLeft + GetSystemMetrics(78) &&
             clip.Bottom == desktopTop + GetSystemMetrics(79);
         var info = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
         if (!GetCursorInfo(ref info)) return null;
-        if ((info.flags & CURSOR_SUPPRESSED) != 0)
+        var blank = CursorImageIsBlank(info.hCursor, inspectImage);
+        if (GetForegroundWindow() != gameHwnd) return null;
+        // 部分 GLFW 环境隐藏光标但没有可识别的 ClipCursor 矩形。
+        // 仅后台 WM_SETCURSOR 得到游戏确认后接受空光标；落指快读仍使用严格的原判据。
+        if (glfw && refreshedByGame && blank == true) return false;
+        // 菜单有可见的真实箭头时，约束矩形本身不证明已经进入世界。
+        if (refreshedByGame && blank == false && (info.flags & CURSOR_SHOWING) != 0) return true;
+        return GameCursorClassifier.Classify(confined, wholeDesktop, blank,
+            (info.flags & CURSOR_SHOWING) != 0, (info.flags & CURSOR_SUPPRESSED) != 0, refreshedByGame);
+    }
+
+    internal static bool? CursorImageIsBlank(IntPtr cursor, bool inspectImage = true)
+    {
+        if (cursor == IntPtr.Zero) return true;
+        lock (CursorImageCacheLock)
+            if (CursorImageCache.TryGetValue(cursor, out var cached)) return cached;
+        if (!inspectImage) return null;
+        if (!GetIconInfo(cursor, out var info)) return null;
+        try
         {
-            // 抑制本身不能判为菜单；游戏约束 + 显式空光标仍是独立的抓取证据。
-            if (confined && info.hCursor == IntPtr.Zero && (!wholeDesktop || allowFullscreenCapture)) return false;
-            // 菜单释放约束后，触屏仍可能让箭头处于抑制状态。此时结合释放约束的证据，
-            // 交由上层持续采样确认，不能等到用户接入物理鼠标才恢复菜单操作。
-            if (info.hCursor != IntPtr.Zero && (!confined || wholeDesktop)) return true;
-            return null;
+            bool? blank;
+            if (info.ColorBitmap != IntPtr.Zero)
+            {
+                // 透明的 RGBA 光标也有非零句柄/彩色位图，不能把它当作菜单箭头。
+                using var color = System.Drawing.Bitmap.FromHbitmap(info.ColorBitmap);
+                blank = ColorCursorIsBlank(cursor, color.Width, color.Height);
+            }
+            else if (info.MaskBitmap == IntPtr.Zero) return null;
+            else
+            {
+                using var mask = System.Drawing.Bitmap.FromHbitmap(info.MaskBitmap);
+                blank = GameCursorClassifier.IsBlankMonochrome(mask.Width, mask.Height, (x, y) =>
+                {
+                    var pixel = mask.GetPixel(x, y);
+                    return pixel.R > 127 && pixel.G > 127 && pixel.B > 127;
+                });
+            }
+            if (blank.HasValue)
+            {
+                lock (CursorImageCacheLock)
+                {
+                    if (CursorImageCache.Count >= 64) CursorImageCache.Clear();
+                    CursorImageCache[cursor] = blank.Value;
+                }
+            }
+            return blank;
         }
-        var visible = info.hCursor != IntPtr.Zero && (info.flags & CURSOR_SHOWING) != 0;
-        // 可见光标是菜单证据，即使游戏遗留了较小的 ClipCursor 矩形也不能拒绝菜单模式。
-        if (visible) return true;
-        if (!visible && confined && (!wholeDesktop || (allowFullscreenCapture && info.hCursor == IntPtr.Zero))) return false;
-        return null;
+        catch { return null; }
+        finally
+        {
+            // GetIconInfo 返回的是新建 GDI 位图；原始游戏光标句柄绝不能销毁。
+            if (info.MaskBitmap != IntPtr.Zero) DeleteObject(info.MaskBitmap);
+            if (info.ColorBitmap != IntPtr.Zero) DeleteObject(info.ColorBitmap);
+        }
+    }
+
+    private static bool? ColorCursorIsBlank(IntPtr cursor, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || width > 256 || height > 256) return null;
+        // 在黑、白背景各画一次：透明图形均不改变背景，纯黑/白或反色图形则会改变其中一幅。
+        // 使用 DrawIconEx 本身的 AND/XOR/alpha 规则，不依赖 GDI+ 读 HBITMAP 时丢失的 alpha。
+        foreach (var background in new[] { System.Drawing.Color.Black, System.Drawing.Color.White })
+        {
+            using var image = new System.Drawing.Bitmap(width, height);
+            using (var graphics = System.Drawing.Graphics.FromImage(image))
+            {
+                graphics.Clear(background);
+                var hdc = graphics.GetHdc();
+                bool drawn;
+                try { drawn = DrawIconEx(hdc, 0, 0, cursor, width, height, 0, IntPtr.Zero, 0x0003); }
+                finally { graphics.ReleaseHdc(hdc); }
+                if (!drawn) return null;
+            }
+            for (var y = 0; y < height; y++)
+                for (var x = 0; x < width; x++)
+                {
+                    var pixel = image.GetPixel(x, y);
+                    if (pixel.R != background.R || pixel.G != background.G || pixel.B != background.B) return false;
+                }
+        }
+        return true;
     }
 
     /// <summary>
@@ -489,7 +654,7 @@ internal static class TouchInputInjector
 
     public static bool IsValidBinding(string? binding, bool command = false)
     {
-       if (binding is null || string.IsNullOrWhiteSpace(binding)) return false;
+        if (string.IsNullOrWhiteSpace(binding)) return false;
         var value = binding.Trim().ToUpperInvariant();
         if (command) return value is "SENS+" or "SENS-" or "GRAB" or "HIDE" or "SHOW" or "KEYBOARD" or "SETTINGS" or "MENU";
         if (value is "MOUSE_L" or "MOUSE_R" or "MOUSE_M" or "WHEEL_UP" or "WHEEL_DOWN") return true;

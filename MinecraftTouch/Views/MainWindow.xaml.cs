@@ -1,9 +1,12 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Threading;
+using System.Threading;
 using MinecraftTouch.Models;
 using MinecraftTouch.Services;
 
@@ -27,6 +30,41 @@ public sealed class WindowRow : INotifyPropertyChanged
 
 public partial class MainWindow : Window
 {
+    private const int WmGetMinMaxInfo = 0x0024;
+    private const uint MonitorDefaultToNearest = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MinMaxInfo
+    {
+        public NativePoint Reserved;
+        public NativePoint MaxSize;
+        public NativePoint MaxPosition;
+        public NativePoint MinTrackSize;
+        public NativePoint MaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public NativeRect Monitor;
+        public NativeRect Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    private HwndSource? _windowSource;
     private readonly List<WindowRow> _known = new();
     private readonly ObservableCollection<WindowRow> _visible = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
@@ -36,6 +74,12 @@ public partial class MainWindow : Window
     private bool _scanInProgress;
     private bool _closing;
     private bool _ready;
+    private readonly NotificationService _notifications = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly Dictionary<GameProcessInfo, TouchOverlayState> _lastStates = new();
+    private readonly HashSet<(int Pid, long Started)> _handledProcesses = new();
+    private bool _checkingUpdate;
+    private string? _updateUrl;
 
     public MainWindow()
     {
@@ -43,41 +87,90 @@ public partial class MainWindow : Window
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         WindowList.ItemsSource = _visible;
-        var cfg = SettingsStore.Current;
-        ScaleSlider.Value = cfg.TouchOverlayButtonScale;
-        OpacitySlider.Value = cfg.TouchOverlayOpacityPercent;
-        SensitivitySlider.Value = cfg.TouchOverlayLookSensitivity;
-        ScaleSlider.ValueChanged += Parameters_Changed;
-        OpacitySlider.ValueChanged += Parameters_Changed;
-        SensitivitySlider.ValueChanged += Parameters_Changed;
+        VersionFooterText.Text = $"v{App.Version}  /  by xztx127";
+        VersionBadgeText.Text = "v" + App.Version;
+        TitleVersionText.Text = "v" + App.Version;
+        UpdateStatusText.Text = $"当前版本 {App.Version} · GitHub 正式版更新";
         UpdateThemeButton();
         TouchOverlayService.Changed += Overlay_Changed;
         _timer.Tick += async (_, _) => { CountUsage(); await RefreshAsync(); };
-        Loaded += async (_, _) => { _timer.Start(); await RefreshAsync(); };
+        Loaded += async (_, _) =>
+        {
+            MotionService.Enter(Shell);
+            _timer.Start(); await RefreshAsync();
+            if (!_closing && SettingsStore.Current.CheckUpdatesOnStartup) await CheckUpdatesAsync();
+        };
         Closing += OnClosing;
+        StateChanged += (_, _) => UpdateWindowStateIcon();
+        UpdateWindowStateIcon();
         _ready = true;
         UpdateRows();
+        UpdatePreferenceSummary();
     }
-    private void UpdateThemeButton() => ThemeButton.Content = SettingsStore.Current.DarkMode ? "切换浅色" : "切换深色";
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        _windowSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+        _windowSource?.AddHook(MainWindowProc);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _windowSource?.RemoveHook(MainWindowProc);
+        _windowSource = null;
+        base.OnClosed(e);
+    }
+
+    private IntPtr MainWindowProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message != WmGetMinMaxInfo || lParam == IntPtr.Zero) return IntPtr.Zero;
+
+        // WindowStyle=None + WindowChrome 在最大化时不能依赖 WPF 的默认非客户区计算。
+        // 直接按当前显示器的工作区限制最大化矩形，避免标题栏/正文被屏幕边缘或任务栏裁掉。
+        var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero) return IntPtr.Zero;
+        var monitorInfo = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(monitor, ref monitorInfo)) return IntPtr.Zero;
+
+        var info = Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        var work = monitorInfo.Work;
+        var bounds = monitorInfo.Monitor;
+        info.MaxPosition.X = work.Left - bounds.Left;
+        info.MaxPosition.Y = work.Top - bounds.Top;
+        info.MaxSize.X = work.Right - work.Left;
+        info.MaxSize.Y = work.Bottom - work.Top;
+        info.MaxTrackSize = info.MaxSize;
+        Marshal.StructureToPtr(info, lParam, false);
+        handled = true;
+        return IntPtr.Zero;
+    }
+
+    private void UpdateWindowStateIcon()
+    {
+        if (MaximizeIcon == null || RestoreIcon == null) return;
+        var maximized = WindowState == WindowState.Maximized;
+        MaximizeIcon.Visibility = maximized ? Visibility.Collapsed : Visibility.Visible;
+        RestoreIcon.Visibility = maximized ? Visibility.Visible : Visibility.Collapsed;
+    }
+    private void Minimize_Click(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
+    private void MaximizeRestore_Click(object sender, RoutedEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
+        else SystemCommands.MaximizeWindow(this);
+    }
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void UpdateThemeButton() => ThemeButton.Content = SettingsStore.Current.DarkMode ? "☀  浅色" : "☾  深色";
     private void Theme_Click(object sender, RoutedEventArgs e)
     {
         SettingsStore.Current.DarkMode = !SettingsStore.Current.DarkMode;
         ThemeService.Apply(SettingsStore.Current.DarkMode);
         UpdateThemeButton(); SavePreferences();
     }
-    private void Parameters_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (!_ready) return;
-        var cfg = SettingsStore.Current;
-        cfg.TouchOverlayButtonScale = ScaleSlider.Value;
-        cfg.TouchOverlayOpacityPercent = OpacitySlider.Value;
-        cfg.TouchOverlayLookSensitivity = SensitivitySlider.Value;
-        SavePreferences();
-    }
     private void SavePreferences()
     {
         StatusText.Text = SettingsStore.TrySave()
-            ? "设置已保存。触摸板参数在下次开启时生效；按键与布局保存后立即生效。"
+            ? "设置已保存。"
             : "设置保存失败：" + SettingsStore.LastSaveError;
     }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
@@ -92,7 +185,7 @@ public partial class MainWindow : Window
             foreach (var row in _known.Where(r => r.Info.HasExited).ToList())
             {
                 TouchOverlayService.Detach(row.Info);
-                _known.Remove(row); _visible.Remove(row); row.Info.Dispose();
+                _known.Remove(row); _visible.Remove(row); _lastStates.Remove(row.Info); row.Info.Dispose();
             }
             foreach (var candidate in candidates)
             {
@@ -109,13 +202,28 @@ public partial class MainWindow : Window
                 }
             }
             UpdateRows();
+            ProcessStartupRules();
         }
         catch (Exception ex) { AppLog.Write(ex.ToString()); StatusText.Text = "刷新窗口失败，可点击刷新重试。"; }
         finally { _scanInProgress = false; }
     }
     private void Filter_Changed(object sender, RoutedEventArgs e) { if (_ready) UpdateRows(); }
     private void Selection_Changed(object sender, SelectionChangedEventArgs e) { if (_ready) RefreshActions(); }
-    private void Overlay_Changed() { if (!_closing && _ready) UpdateRows(); }
+    private void Overlay_Changed()
+    {
+        if (_closing || !_ready) return;
+        foreach (var row in _known)
+        {
+            var state = TouchOverlayService.GetStatus(row.Info).State;
+            _lastStates.TryGetValue(row.Info, out var previous);
+            _lastStates[row.Info] = state;
+            if (state == previous) continue;
+            if (state == TouchOverlayState.Enabled) _notifications.Show("触屏模式已开启", row.Title);
+            else if (state == TouchOverlayState.Failed) _notifications.Show("触屏模式开启失败", row.Error ?? row.Title, true);
+            else if (state == TouchOverlayState.Disabled && previous == TouchOverlayState.Enabled) _notifications.Show("触屏模式已关闭", row.Title);
+        }
+        UpdateRows();
+    }
     private void UpdateRows()
     {
         if (!_ready) return;
@@ -141,7 +249,7 @@ public partial class MainWindow : Window
         var state = row == null ? TouchOverlayState.Disabled : TouchOverlayService.GetStatus(row.Info).State;
         EnableButton.IsEnabled = running && (state is TouchOverlayState.Disabled or TouchOverlayState.Failed);
         DisableButton.IsEnabled = running && (state is TouchOverlayState.Enabled or TouchOverlayState.Starting);
-        DisableButton.Content = state == TouchOverlayState.Starting ? "取消开启" : "关闭触摸板";
+        DisableButton.Content = state == TouchOverlayState.Starting ? "取消开启" : "关闭触屏模式";
         FocusButton.IsEnabled = running;
     }
     private void Enable_Click(object sender, RoutedEventArgs e)
@@ -179,8 +287,12 @@ public partial class MainWindow : Window
     }
     private void MoreFeatures_Click(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "作者的启动器有更高级的功能\n\n是否打开 XCL 启动器网站？\nhttps://xcl.xztx127.dpdns.org",
-                "使用更多功能", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
+        const string message =
+            "体验更多功能需要下载作者本人的 XCL 启动器。\n\n" +
+            "XCL 已内置集成触屏模式，还有更多功能等你！\n\n" +
+            "项目官网：xcl.xztx127.dpdns.org\n\n" +
+            "是否现在打开项目官网？";
+        if (MessageBox.Show(this, message, "体验更多功能", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
             OpenLauncherWebsite();
     }
     private void Download_Click(object sender, RoutedEventArgs e) => OpenLauncherWebsite();
@@ -199,9 +311,76 @@ public partial class MainWindow : Window
         SettingsStore.Current.RecommendationDismissed = true;
         SavePreferences(); UpdateRows();
     }
+    private void UpdatePreferenceSummary()
+    {
+        var cfg = SettingsStore.Current;
+        ParameterSummary.Text = $"按键 {cfg.TouchOverlayButtonScale:F2}×  ·  不透明度 {cfg.TouchOverlayOpacityPercent:0.##}%  ·  灵敏度 {cfg.TouchOverlayLookSensitivity:F2}";
+        RuleSummary.Text = $"{cfg.InstanceRules.Count(r => r.Behavior != StartupBehavior.Disabled)} 条启用的启动规则  ·  通知{(cfg.NotificationsEnabled ? "已开启" : "已关闭")}  ·  动画{(cfg.AnimationsEnabled ? "已开启" : "已关闭")}";
+    }
+    private void Preferences_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = (WindowList.SelectedItem as WindowRow)?.Info;
+        if (new PreferencesWindow(selected) { Owner = this }.ShowDialog() != true) return;
+        _notifications.ApplyPreference(); UpdatePreferenceSummary();
+        StatusText.Text = "设置已保存并应用；新启动规则会在下次发现匹配进程时生效。";
+    }
+    private void ProcessStartupRules()
+    {
+        foreach (var row in _known.ToList())
+        {
+            if (_closing || row.Info.HasExited) continue;
+            var rule = SettingsStore.Current.InstanceRules.FirstOrDefault(r => r.Matches(row.Info.ProcessName, row.Title));
+            if (rule == null) continue;
+            long started;
+            try { started = row.Info.Process.StartTime.ToUniversalTime().Ticks; }
+            catch { continue; }
+            if (!_handledProcesses.Add((row.Info.Pid, started))) continue;
+            if (TouchOverlayService.GetStatus(row.Info).State is TouchOverlayState.Enabled or TouchOverlayState.Starting) continue;
+            var accepted = rule.Behavior == StartupBehavior.Automatic || MessageBox.Show(this,
+                $"发现匹配的实例：{row.Title}\n{row.Detail}\n\n是否为这个进程开启触屏模式？选择“否”后，本次进程运行期间不会再次询问。",
+                "实例启动联动", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+            if (!accepted || _closing || row.Info.HasExited) continue;
+            TouchOverlayService.Attach(row.Info, SettingsStore.Current);
+        }
+    }
+    private void AuthorWebsite_Click(object sender, RoutedEventArgs e) => OpenUrl("https://xztx127.dpdns.org");
+    private void ProjectWebsite_Click(object sender, RoutedEventArgs e) => OpenUrl("https://t.xztx127.dpdns.org");
+    private void OpenUpdate_Click(object sender, RoutedEventArgs e) { if (_updateUrl != null) OpenUrl(_updateUrl); }
+    private static void OpenUrl(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch (Exception ex) { AppLog.Warn("无法打开浏览器，请手动访问 " + url + "\n" + ex.Message); }
+    }
+    private async void CheckUpdate_Click(object sender, RoutedEventArgs e) => await CheckUpdatesAsync();
+    private async Task CheckUpdatesAsync()
+    {
+        if (_checkingUpdate || _closing) return;
+        _checkingUpdate = true; CheckUpdateButton.IsEnabled = false; CheckUpdateButton.Content = "检查中…";
+        UpdateStatusText.Text = "正在连接 GitHub…";
+        try
+        {
+            var result = await UpdateService.CheckAsync(_lifetime.Token);
+            if (_closing) return;
+            UpdateStatusText.Text = result.Message;
+            if (result.Available)
+            {
+                _updateUrl = result.Url; OpenUpdateButton.Visibility = Visibility.Visible;
+                ReleaseNotesText.Text = string.IsNullOrWhiteSpace(result.Notes) ? "发布者尚未填写更新说明。" : result.Notes;
+                ReleaseNotesText.Visibility = Visibility.Visible;
+                _notifications.Show("MinecraftTouch 有新版本", result.Message);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _checkingUpdate = false;
+            if (!_closing) { CheckUpdateButton.IsEnabled = true; CheckUpdateButton.Content = "检查更新"; }
+        }
+    }
     private void OnClosing(object? sender, CancelEventArgs e)
     {
         CountUsage(); _closing = true; _timer.Stop();
+        _lifetime.Cancel(); _notifications.Dispose();
         TouchOverlayService.Changed -= Overlay_Changed;
         TouchOverlayService.CloseAll();
         TouchMousePromotionFilter.Disable();
