@@ -1,0 +1,1 @@
+namespace MinecraftTouch.Services; internal static class ErrorPresenter { internal static void LogTechnicalDetail(string message) => AppLog.Write(message); }

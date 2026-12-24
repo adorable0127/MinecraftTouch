@@ -1,7 +1,7 @@
 <Window x:Class="MinecraftTouch.Views.TouchOverlayWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="我的世界java版触屏工具 · 触摸板"
+        Title="{DynamicResource Str_Legacy_4bb4641b1994aac1}"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -53,7 +53,7 @@
             <Setter Property="Background" Value="#73000000"/>
         </Style>
 
-        <Style x:Key="KeyTextStyle" TargetType="TextBlock">
+        <Style x:Key="KeyTextStyle" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
             <Setter Property="Foreground" Value="White"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -72,10 +72,24 @@
     <Grid x:Name="RootGrid">
         <Border x:Name="ViewPad" Background="#01000000"/>
         <Canvas x:Name="ControlCanvas" Background="{x:Null}" ClipToBounds="True"/>
+        <!-- 触摸板：独立的相对位移区。手指在上面滑动 = 移动鼠标指针（菜单里）/ 转动视角（游戏里），
+             轻点 = 鼠标左键。放在右侧中部，避开默认的左下摇杆、右下动作键和底部快捷栏。 -->
+        <Border x:Name="TouchpadPad" Width="220" Height="140" HorizontalAlignment="Right" VerticalAlignment="Center"
+                Margin="0,0,24,0" CornerRadius="12" BorderThickness="1" BorderBrush="#80FFFFFF" Background="#4D000000"
+                Visibility="Collapsed">
+            <TextBlock Text="{DynamicResource Str_Legacy_244f9df71df92c19}" Style="{StaticResource SmallKeyTextStyle}" Opacity="0.6" VerticalAlignment="Top" Margin="0,8,0,0"/>
+        </Border>
         <Border x:Name="RestoreKey" Style="{StaticResource SmallKeyStyle}"
                 HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,10,0"
                 Background="#B3000000" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource SmallKeyTextStyle}" Text="显示"/>
+            <TextBlock Style="{StaticResource SmallKeyTextStyle}" Text="{DynamicResource Str_Legacy_d9bdbc58f2a9a493}"/>
+        </Border>
+        <!-- 旧后端的原生光标可能长期被触摸抑制；保留不依赖自动检测的明确出口。 -->
+        <Border x:Name="ModeKey" Style="{StaticResource SmallKeyStyle}" Width="124"
+                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0"
+                Background="#B3205268"
+                ToolTip="{DynamicResource Str_Legacy_d0fa7f03fc53a3dd}">
+            <TextBlock x:Name="ModeKeyText" Style="{StaticResource SmallKeyTextStyle}" Text="{DynamicResource Str_Legacy_c9429bc0c77ca0b5}"/>
         </Border>
     </Grid>
 </Window>

@@ -27,12 +27,6 @@ internal static class SelfTests
         {
             SettingsStore.DataDirectory = profile;
             SettingsStore.Load();
-            Check(App.Version == "1.1.0" && typeof(App).Assembly.GetName().Version == new Version(1, 1, 0, 0),
-                "declared and compiled application versions are 1.1.0");
-            ModeDetectionTests.Run(Check);
-            Check(TouchInputInjector.CursorImageIsBlank(IntPtr.Zero) == true &&
-                TouchInputInjector.CursorImageIsBlank(System.Windows.Forms.Cursors.Arrow.Handle) == false,
-                "native empty cursor and standard menu arrow classification");
             var controls = TouchControlSettingsService.CreateDefaults();
             Check(controls.Count >= 30 && TouchControlSettingsService.Validate(controls) == null, "default controls valid");
             Check(controls.Single(c => c.Id == "inventory").Visibility == TouchControlVisibility.Game,
@@ -47,17 +41,6 @@ internal static class SelfTests
                 legacy.Single(c => c.Id == "escape").Visibility == TouchControlVisibility.Always,
                 "migrate only inventory visibility while preserving user layout");
             Check(!TouchControlSettingsService.UpgradeInventoryVisibility(legacy), "inventory migration is idempotent");
-            inventory.Visibility = TouchControlVisibility.Always;
-            SettingsStore.Current.TouchLayoutRevision = 1;
-            JsonStorage.Write(Path.Combine(profile, "touch-controls.json"), legacy);
-            var upgraded = TouchControlSettingsService.Load();
-            Check(upgraded.Single(c => c.Id == "inventory").Visibility == TouchControlVisibility.Game &&
-                upgraded.Single(c => c.Id == "inventory").Binding == "R" && SettingsStore.Current.TouchLayoutRevision == 2,
-                "existing revision-1 inventory visibility receives the one-time game-only upgrade");
-            upgraded.Single(c => c.Id == "inventory").Visibility = TouchControlVisibility.Always;
-            TouchControlSettingsService.Save(upgraded);
-            Check(TouchControlSettingsService.Load().Single(c => c.Id == "inventory").Visibility == TouchControlVisibility.Always,
-                "explicit visibility edits after migration remain user-controlled");
             TouchControlSettingsService.Save(controls);
             var loaded = TouchControlSettingsService.Load();
             Check(loaded.Count == controls.Count && loaded[0].Id == controls[0].Id && loaded.All(c => c.Enabled), "JSON control round trip");
@@ -110,7 +93,7 @@ internal static class SelfTests
                 "rounded checkbox template");
             var combo = grid.Columns[3].GetCellContent(grid.SelectedItem) as ComboBox;
             Check(combo != null && combo.Template != null, "enum display template");
-            overlay = new TouchOverlayWindow(IntPtr.Zero, 1, 85, 1.4);
+            overlay = new TouchOverlayWindow(IntPtr.Zero, 1, 85, 1.4, 0, () => false);
             Check(overlay.FindName("ControlCanvas") is Canvas, "overlay XAML loads without launcher");
             report.Add("PASS all checks. Native touch/game interaction still requires manual Windows testing.");
             return 0;

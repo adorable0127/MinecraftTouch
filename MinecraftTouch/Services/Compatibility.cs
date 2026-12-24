@@ -10,14 +10,10 @@ namespace MinecraftTouch.Services
         public static double Clamp(double value, double min, double max) => Math.Max(min, Math.Min(max, value));
         public static int Clamp(int value, int min, int max) => Math.Max(min, Math.Min(max, value));
         public static long Clamp(long value, long min, long max) => Math.Max(min, Math.Min(max, value));
-        public static bool Remove<TKey, TValue>(this Dictionary<TKey, TValue> values, TKey key, out TValue value)
+        public static bool Remove<TKey, TValue>(this Dictionary<TKey, TValue> values, TKey key, out TValue value) where TKey : notnull
         {
             if (!values.TryGetValue(key, out value!)) return false;
             return values.Remove(key);
         }
     }
-}
-namespace System.Runtime.CompilerServices
-{
-    internal static class IsExternalInit { }
 }

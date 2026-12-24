@@ -39,33 +39,14 @@ internal static class SettingsStore
             if (File.Exists(path)) Current = JsonStorage.Read<ToolSettings>(path) ?? new ToolSettings();
         }
         catch (Exception ex) { AppLog.Write("读取配置失败，使用默认配置：" + ex); }
-        if (Current.SettingsRevision < 1)
-        {
-            Current.Touchpad = new TouchpadPreferences();
-            Current.NotificationsEnabled = Current.CheckUpdatesOnStartup = Current.AnimationsEnabled = true;
-            Current.SettingsRevision = 1;
-        }
-        if (!Enum.IsDefined(typeof(GameInputBackendKind), Current.InputBackend)) Current.InputBackend = GameInputBackendKind.Auto;
-        Current.Touchpad ??= new TouchpadPreferences();
-        Current.Touchpad.Normalize();
-        Current.InstanceRules = (Current.InstanceRules ?? new List<InstanceRule>())
-            .Where(r => r != null && !string.IsNullOrWhiteSpace(r.ProcessName) && !string.IsNullOrWhiteSpace(r.WindowTitle) && Enum.IsDefined(typeof(StartupBehavior), r.Behavior)).ToList();
-        Current.TouchOverlayButtonScale = Normalize(Current.TouchOverlayButtonScale, 0.25, 3, 1);
+        Current.TouchOverlayButtonScale = Normalize(Current.TouchOverlayButtonScale, 0.5, 2, 1);
         Current.TouchOverlayOpacityPercent = Normalize(Current.TouchOverlayOpacityPercent, 20, 100, 85);
-        Current.TouchOverlayLookSensitivity = Normalize(Current.TouchOverlayLookSensitivity, 0.05, 10, 1.4);
+        Current.TouchOverlayLookSensitivity = Normalize(Current.TouchOverlayLookSensitivity, 0.4, 4, 1.4);
         Current.ActiveSeconds = Math.Max(0, Compatibility.IsFinite(Current.ActiveSeconds) ? Current.ActiveSeconds : 0);
         Current.SuccessfulStarts = Math.Max(0, Current.SuccessfulStarts);
     }
     private static double Normalize(double n, double min, double max, double fallback)
         => Compatibility.IsFinite(n) && n >= min && n <= max ? n : fallback;
-    public static bool TryApply(ToolSettings settings)
-    {
-        var previous = Current;
-        Current = settings;
-        if (TrySave()) return true;
-        Current = previous;
-        return false;
-    }
     public static bool TrySave()
     {
         try { JsonStorage.Write(Path.Combine(DataDirectory, "settings.json"), Current); LastSaveError = null; return true; }

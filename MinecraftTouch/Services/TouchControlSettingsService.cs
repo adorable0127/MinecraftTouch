@@ -8,8 +8,9 @@ namespace MinecraftTouch.Services;
 public static class TouchControlSettingsService
 {
     private static string FilePath => Path.Combine(SettingsStore.DataDirectory, "touch-controls.json");
-    private const int InventoryVisibilityLayoutRevision = 2;
     public static event Action? Changed;
+    public static bool TouchpadEnabled => SettingsStore.Current.TouchpadEnabled;
+    public static void SaveTouchpadEnabled(bool enabled, bool notify = true) { SettingsStore.Current.TouchpadEnabled = enabled; SettingsStore.TrySave(); if (notify) Changed?.Invoke(); }
 
     public static List<TouchControlDefinition> Load()
     {
@@ -41,18 +42,13 @@ public static class TouchControlSettingsService
 
     private static List<TouchControlDefinition> ApplyLayoutUpgrade(List<TouchControlDefinition> controls)
     {
-        if (SettingsStore.Current.TouchLayoutRevision >= InventoryVisibilityLayoutRevision) return controls;
+        if (SettingsStore.Current.TouchLayoutRevision >= 1) return controls;
         var changed = UpgradeInventoryVisibility(controls);
         try
         {
             if (changed) JsonStorage.Write(FilePath, controls);
-            var previousRevision = SettingsStore.Current.TouchLayoutRevision;
-            SettingsStore.Current.TouchLayoutRevision = InventoryVisibilityLayoutRevision;
-            if (!SettingsStore.TrySave())
-            {
-                SettingsStore.Current.TouchLayoutRevision = previousRevision;
-                AppLog.Write("背包按钮显示范围升级标记未保存，将在下次加载时重试。");
-            }
+            SettingsStore.Current.TouchLayoutRevision = 1;
+            SettingsStore.TrySave();
         }
         catch (Exception ex) { AppLog.Write("背包按钮显示范围升级未保存：" + ex); }
         return controls;
@@ -116,7 +112,6 @@ public static class TouchControlSettingsService
         Add("right", "D\n右", "D", TouchControlMode.Hold, TouchControlAnchor.BottomLeft, 168, 102);
         Add("backward", "S\n后", "S", TouchControlMode.Hold, TouchControlAnchor.BottomLeft, 98, 32);
         Add("drop", "丢弃 Q", "Q", TouchControlMode.Tap, TouchControlAnchor.BottomRight, 186, 172);
-        // E 默认只在游戏中显示，打开背包后隐藏；旧配置由上方一次性升级。
         Add("inventory", "背包 E", "E", TouchControlMode.Tap, TouchControlAnchor.BottomRight, 116, 172,
             visibility: TouchControlVisibility.Game, menu: TouchMenuAction.Toggle);
         Add("offhand", "换手 F", "F", TouchControlMode.Tap, TouchControlAnchor.BottomRight, 46, 172);
